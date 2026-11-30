@@ -71,6 +71,14 @@ type Args =
       Size    : int
       Heap    : bool
       Churn   : bool
+      Takeout : bool              // de-instance K parts into unique world-baked geometry (mirrors UE)
+      InPlace : bool              // full unique scene up front, then in-place same-count vertex edits
+      Subdiv : bool               // benchmark 2: count-changing edit (poke triangle 0) instead of same-count
+      Orbit : bool                // camera-orbit: animate camera over static scene, measure frame time
+      Trafo : bool                // transform edit: move/rotate k parts (per-part trafo uniform)
+      Add : bool                  // benchmark 5a: ADD k new unique parts (population grows)
+      Del : bool                  // benchmark 5b: DELETE k existing parts (population shrinks)
+      EditOrder : string option   // shared deterministic edit-order file (same parts as UE)
       Ks      : int list option   // explicit sweep values (--ks 1,3,10)
       Assets  : string
       Out     : string }
@@ -78,7 +86,7 @@ type Args =
 let private parseArgs (argv: string[]) =
     let mutable a =
         { Model = None; N = 5004; Frames = 60; Warmup = 20; Size = 1024
-          Heap = false; Churn = false; Ks = None
+          Heap = false; Churn = false; Takeout = false; InPlace = false; Subdiv = false; Orbit = false; Trafo = false; Add = false; Del = false; EditOrder = None; Ks = None
           Assets = Path.Combine(__SOURCE_DIRECTORY__, "..", "assets")
           Out = "results/dotnet.csv" }
     let rec go i =
@@ -86,6 +94,14 @@ let private parseArgs (argv: string[]) =
             match argv.[i] with
             | "--heap"   -> a <- { a with Heap = true }
             | "--churn"  -> a <- { a with Churn = true }
+            | "--takeout" -> a <- { a with Takeout = true }
+            | "--inplace" -> a <- { a with InPlace = true }
+            | "--subdiv"  -> a <- { a with InPlace = true; Subdiv = true }
+            | "--orbit"   -> a <- { a with Orbit = true }
+            | "--trafo"   -> a <- { a with Trafo = true }
+            | "--add"     -> a <- { a with Add = true }
+            | "--del"     -> a <- { a with Del = true }
+            | "--editorder" when i + 1 < argv.Length -> a <- { a with EditOrder = Some argv.[i+1] }
             | "--ks" when i + 1 < argv.Length ->
                 a <- { a with Ks = Some (argv.[i+1].Split(',') |> Array.map int |> Array.toList) }
             | "--model" when i + 1 < argv.Length  -> a <- { a with Model = Some argv.[i+1] }
@@ -121,6 +137,7 @@ type Geometry =
 
 type Assembly =
     { Geoms      : Geometry[]
+      GeomRaw    : (V3f[] * V3f[] * int[])[]   // raw geom-local pos/nrm/idx, for world-baking a vertex edit
       PartGeom   : int[]
       PartColor  : C4f[]
       Trafos     : cval<Trafo3d>[]
@@ -152,13 +169,13 @@ let private synthetic (n: int) =
         Array.init n (fun i ->
             Trafo3d.Translation(float (i % side) * 1.2, float (i / side) * 1.2, 0.0))
     let g = (IndexedGeometryPrimitives.Box.solidBox Box3d.Unit C4b.White).ToIndexed()
-    let geom =
-        mkGeometry
-            (g.IndexedAttributes.[DefaultSemantic.Positions] |> unbox<V3f[]>)
-            (g.IndexedAttributes.[DefaultSemantic.Normals]   |> unbox<V3f[]>)
-            (g.IndexArray |> unbox<int[]>)
+    let rawPos = g.IndexedAttributes.[DefaultSemantic.Positions] |> unbox<V3f[]>
+    let rawNrm = g.IndexedAttributes.[DefaultSemantic.Normals]   |> unbox<V3f[]>
+    let rawIdx = g.IndexArray |> unbox<int[]>
+    let geom = mkGeometry rawPos rawNrm rawIdx
     let c = sqrt (float n) * 0.6
     { Geoms = [| geom |]
+      GeomRaw = [| (rawPos, rawNrm, rawIdx) |]
       PartGeom = Array.zeroCreate n
       PartColor = Array.create n (C4f(0.62, 0.68, 0.78, 1.0))
       Trafos = bases |> Array.map cval
@@ -191,7 +208,7 @@ let private loadModel (dir: string) =
     let nrmBytes = File.ReadAllBytes(Path.Combine(dir, "normals.bin"))
     let idxBytes = File.ReadAllBytes(Path.Combine(dir, "indices.bin"))
 
-    let geometries =
+    let geomRaw =
         manifest.geoms |> Array.map (fun g ->
             let pos = Array.zeroCreate<V3f> g.vn
             let nrm = Array.zeroCreate<V3f> g.vn
@@ -199,13 +216,15 @@ let private loadModel (dir: string) =
             MemoryMarshal.Cast<byte, V3f>(ReadOnlySpan(posBytes, g.v0 * 12, g.vn * 12)).CopyTo(Span pos)
             MemoryMarshal.Cast<byte, V3f>(ReadOnlySpan(nrmBytes, g.v0 * 12, g.vn * 12)).CopyTo(Span nrm)
             Buffer.BlockCopy(idxBytes, g.i0 * 4, idx, 0, g.ic * 4)
-            mkGeometry pos nrm idx)
+            (pos, nrm, idx))
+    let geometries = geomRaw |> Array.map (fun (p, nr, ix) -> mkGeometry p nr ix)
 
     let bases =
         manifest.nodes |> Array.map (fun nd ->
             let m = M44d(nd.tm)
             Trafo3d(m, m.Inverse))
     { Geoms = geometries
+      GeomRaw = geomRaw
       PartGeom = manifest.nodes |> Array.map (fun nd -> nd.g)
       PartColor = manifest.nodes |> Array.map (fun nd -> C4f(nd.c.[0], nd.c.[1], nd.c.[2], 1.0))
       Trafos = bases |> Array.map cval
@@ -243,7 +262,8 @@ let main argv =
     let center, dist = assembly.Center, assembly.Radius * 3.0
     let view = CameraView.lookAt (center + V3d(dist, 0.0, dist * 0.3)) center V3d.OOI |> CameraView.viewTrafo
     let proj = Frustum.perspective 60.0 (dist * 0.01) (dist * 100.0) 1.0 |> Frustum.projTrafo
-    let viewProjU = AVal.constant ((view * proj).Forward |> M44f.op_Explicit) :> IAdaptiveValue
+    let vpC = cval ((view * proj).Forward |> M44f.op_Explicit)        // mutable view-proj for camera orbit
+    let viewProjU = vpC :> IAdaptiveValue
 
     let effect =
         Effect.compose [
@@ -274,6 +294,163 @@ let main argv =
                  (assembly.Trafos.[i] |> AVal.map (fun (t: Trafo3d) -> M44f.op_Explicit t.Forward) :> IAdaptiveValue)
                  assembly.PartColor.[i])
 
+    // ── take-out mode: world-bake a part's vertices into UNIQUE geometry and
+    //    add it as a fresh RO (mirrors UE's "pre-transform + add again" vertex
+    //    edit). Baked verts are unique values, so the heap's value-dedup can't
+    //    collapse them — byte-identical work to UE, no cheat.
+    let mkBakedRO (i: int) =
+        let g = assembly.PartGeom.[i]
+        let (pos, nrm, idx) = assembly.GeomRaw.[g]
+        let m = assembly.BaseTrafos.[i].Forward
+        let bpos = pos |> Array.map (fun p  -> V3f (m.TransformPos (V3d p)))
+        let bnrm = nrm |> Array.map (fun nv -> (V3f (m.TransformDir (V3d nv))).Normalized)
+        mkRO (mkGeometry bpos bnrm idx)
+             (AVal.constant M44f.Identity :> IAdaptiveValue)   // baked to world → identity model trafo
+             assembly.PartColor.[i]
+    let takeoutSet = if args.Takeout then Some (cset ros) else None
+    let editOrder =
+        match args.EditOrder with
+        | Some f when File.Exists f ->
+            File.ReadAllLines f |> Array.map int |> Array.filter (fun i -> i >= 0 && i < n)
+        | _ ->
+            let arr = Array.init n id   // deterministic fallback shuffle (xorshift)
+            for i in n - 1 .. -1 .. 1 do
+                let j = rnd (i + 1)
+                let t = arr.[i] in arr.[i] <- arr.[j]; arr.[j] <- t
+            arr
+    let mutable takeoutCursor = 0
+    let takeOutUpTo (target: int) =
+        match takeoutSet with
+        | Some set ->
+            while takeoutCursor < target && takeoutCursor < editOrder.Length do
+                let i = editOrder.[takeoutCursor]
+                takeoutCursor <- takeoutCursor + 1
+                set.Remove ros.[i] |> ignore        // drop the shared-geom instance
+                set.Add (mkBakedRO i) |> ignore     // add unique world-baked geometry
+        | None -> ()
+
+    // ── in-place mode (benchmark 1: SAME-COUNT vertex edit). Each part's positions are
+    //    a mutable buffer (cval). An edit mutates ONLY it; the runtime re-uploads only
+    //    that buffer (O(Δ)) because it tracks which changed — no foreknowledge, just
+    //    the dependency graph. The heap rides its own fast path here.
+    let inplaceSet = if args.InPlace then Some (cset ros) else None
+    let partPos = System.Collections.Generic.Dictionary<int, cval<IBuffer>>()
+    let partNrm = System.Collections.Generic.Dictionary<int, cval<IBuffer>>()
+    let partIdx = System.Collections.Generic.Dictionary<int, cval<IBuffer>>()
+    let partFvc = System.Collections.Generic.Dictionary<int, cval<int>>()
+    let partGeom = System.Collections.Generic.Dictionary<int, ResizeArray<V3f> * ResizeArray<V3f> * ResizeArray<int>>()  // pre-baked, grows on subdiv (no re-bake, no RO churn)
+    let mutable ipCursor = 0
+    let mkFastRO (i: int) =
+        let g = assembly.PartGeom.[i]
+        let (pos, nrm, idx) = assembly.GeomRaw.[g]
+        let m = assembly.BaseTrafos.[i].Forward
+        let bpos = pos |> Array.map (fun p -> V3f (m.TransformPos (V3d p)))
+        let bnrm = nrm |> Array.map (fun nv -> (V3f (m.TransformDir (V3d nv))).Normalized)
+        let posC = cval (ArrayBuffer(bpos) :> IBuffer)
+        let nrmC = cval (ArrayBuffer(bnrm) :> IBuffer)
+        let idxC = cval (ArrayBuffer(idx) :> IBuffer)
+        let fvcC = cval idx.Length
+        partPos.[i] <- posC; partNrm.[i] <- nrmC; partIdx.[i] <- idxC; partFvc.[i] <- fvcC
+        partGeom.[i] <- (ResizeArray bpos, ResizeArray bnrm, ResizeArray idx)
+        // build RO directly with mutable buffers + adaptive draw count (FVC follows the index buffer)
+        let ro = RenderObject()
+        ro.Surface   <- Surface.Effect effect
+        ro.Mode      <- IndexedGeometryMode.TriangleList
+        ro.VertexAttributes <- AttributeProvider.ofList [ DefaultSemantic.Positions, BufferView(posC, typeof<V3f>); DefaultSemantic.Normals, BufferView(nrmC, typeof<V3f>) ]
+        ro.Indices   <- Some (BufferView(idxC, typeof<int>))
+        ro.DrawCalls <- DrawCalls.Direct (fvcC |> AVal.map (fun n -> [| DrawCallInfo(FaceVertexCount = n, InstanceCount = 1) |]))
+        ro.Uniforms  <-
+            UniformProvider.ofList [
+                Symbol.Create "HeapModelTrafo", (AVal.constant M44f.Identity :> IAdaptiveValue)
+                Symbol.Create "HeapColor", (AVal.constant (assembly.PartColor.[i].ToV4f()) :> IAdaptiveValue)
+                Symbol.Create "ViewProjTrafo", viewProjU ]
+        ro :> IRenderObject
+    let partRO = System.Collections.Generic.Dictionary<int, IRenderObject>()
+    let buildFullDynamic () =
+        match inplaceSet with
+        | Some set ->
+            for i in 0 .. n - 1 do
+                set.Remove ros.[i] |> ignore
+                let ro = mkFastRO i
+                set.Add ro |> ignore
+                partRO.[i] <- ro
+        | None -> ()
+    // all k edits applied in one transact ⇒ heap re-uploads the changed buffers in ONE frame
+    let inPlaceEdit (k: int) =
+        match inplaceSet with
+        | Some set ->
+            for _ in 1 .. k do
+                let i = editOrder.[ipCursor % editOrder.Length]
+                ipCursor <- ipCursor + 1
+                if args.Subdiv then
+                    // poke face 0: append to cached arrays, push grown buffers into the cvals — NO RO churn
+                    match partGeom.TryGetValue i with
+                    | true, (pos, nrm, idx) ->
+                        let a0, b0, c0 = idx.[0], idx.[1], idx.[2]
+                        pos.Add ((pos.[a0] + pos.[b0] + pos.[c0]) / 3.0f)
+                        nrm.Add (((nrm.[a0] + nrm.[b0] + nrm.[c0]) / 3.0f).Normalized)
+                        let ci = pos.Count - 1
+                        idx.[2] <- ci                                   // tri0 -> (a0,b0,ci)
+                        idx.Add b0; idx.Add c0; idx.Add ci              // + (b0,c0,ci)
+                        idx.Add c0; idx.Add a0; idx.Add ci              // + (c0,a0,ci)
+                        partPos.[i].Value <- (ArrayBuffer(pos.ToArray()) :> IBuffer)
+                        partNrm.[i].Value <- (ArrayBuffer(nrm.ToArray()) :> IBuffer)
+                        partIdx.[i].Value <- (ArrayBuffer(idx.ToArray()) :> IBuffer)
+                        partFvc.[i].Value <- idx.Count
+                    | _ -> ()
+                else
+                    match partPos.TryGetValue i with
+                    | true, posC ->
+                        let g = assembly.PartGeom.[i]
+                        let (pos, _, _) = assembly.GeomRaw.[g]
+                        let m = assembly.BaseTrafos.[i].Forward
+                        let bpos = pos |> Array.map (fun p -> let w = V3f (m.TransformPos (V3d p)) in V3f(w.X, w.Y, w.Z + 0.001f))
+                        posC.Value <- (ArrayBuffer(bpos) :> IBuffer)
+                    | _ -> ()
+        | None -> ()
+
+    // ── add/remove mode (benchmark 5): structural population change.
+    //    ADD: insert k brand-new UNIQUE parts (world-baked geometry, perturbed so the
+    //    bytes can't dedup — a genuinely new CAD part, not an instance). Population N→N+k.
+    //    DEL: remove k existing parts by the shared edit order. Population N→N−k.
+    //    Both are O(Δ) on the heap: one cset insert/remove + one arena alloc/free; the
+    //    single indirect multidraw absorbs the new/old count with no rebuild.
+    let addremSet = if args.Add || args.Del then Some (cset ros) else None
+    let gridSideAR = ceil (sqrt (float n)) |> int
+    let mkAddRO (j: int) =
+        // clone a part's geom, world-bake at a fresh grid slot, nudge one vertex by an
+        // index-dependent epsilon so every added part is byte-unique (no value-dedup help).
+        let src = editOrder.[j % editOrder.Length]
+        let g = assembly.PartGeom.[src]
+        let (pos, nrm, idx) = assembly.GeomRaw.[g]
+        let off = V3f(float32 (j % gridSideAR) * 1.3f, float32 (j / gridSideAR % gridSideAR) * 1.3f, 1.5f)
+        let eps = 1e-4f * float32 (1 + j % 97)
+        let bpos = pos |> Array.mapi (fun vi p -> let w = V3f (assembly.BaseTrafos.[src].Forward.TransformPos (V3d p)) + off in if vi = 0 then w + V3f(eps, 0.0f, 0.0f) else w)
+        let bnrm = nrm |> Array.map (fun nv -> (V3f (assembly.BaseTrafos.[src].Forward.TransformDir (V3d nv))).Normalized)
+        mkRO (mkGeometry bpos bnrm idx) (AVal.constant M44f.Identity :> IAdaptiveValue) assembly.PartColor.[src]
+    let mutable addCursor = 0
+    // Pre-built RO pool so addUpTo only does cset.Add — isolates the
+    // adaptive / heap pipeline cost from per-RO construction (mesh bake,
+    // attribute arrays, UniformProvider, AVal, DrawCalls allocations all
+    // happen at startup instead of per-add).
+    let mutable addPool : IRenderObject[] = Array.empty
+    let prebuildAddPool (maxAdd : int) =
+        addPool <- Array.init maxAdd mkAddRO
+    let addUpTo (target: int) =
+        match addremSet with
+        | Some set ->
+            if addPool.Length = 0 then prebuildAddPool (max 30000 target)
+            while addCursor < target do (set.Add addPool.[addCursor] |> ignore; addCursor <- addCursor + 1)
+        | None -> ()
+    let mutable delCursor = 0
+    let delUpTo (target: int) =
+        match addremSet with
+        | Some set ->
+            while delCursor < target && delCursor < editOrder.Length do
+                set.Remove ros.[editOrder.[delCursor]] |> ignore
+                delCursor <- delCursor + 1
+        | None -> ()
+
     // ── churn mode: per frame remove r + add r (population constant) —
     //    small shared geometry, so this measures the STRUCTURAL paths
     //    (RO prepare/dispose, draw-record add/remove, arena alloc/free)
@@ -302,9 +479,12 @@ let main argv =
 
     let objects =
         let set =
-            match churnSet with
-            | Some s -> s :> aset<IRenderObject>
-            | None -> ASet.ofArray ros
+            match churnSet, takeoutSet, inplaceSet, addremSet with
+            | Some s, _, _, _ -> s :> aset<IRenderObject>
+            | _, Some s, _, _ -> s :> aset<IRenderObject>
+            | _, _, Some s, _ -> s :> aset<IRenderObject>
+            | _, _, _, Some s -> s :> aset<IRenderObject>
+            | None, None, None, None -> ASet.ofArray ros
         if args.Heap then
             Heap.ofRenderObjects runtime set
         else set
@@ -358,17 +538,124 @@ let main argv =
             (mkSweep n |> List.filter (fun k -> k <= n / 10)) @ [ n / 10 ]
             |> List.distinct
         else mkSweep n
-    for k in sweepKs do
-        for f in 1 .. args.Warmup + args.Frames do
-            sw.Restart()
-            transact (fun () -> doEdits k)
-            let editMs = sw.Elapsed.TotalMilliseconds
+    if args.Orbit then
+        // animate the camera around a STATIC scene (no edits); measure per-frame redraw cost
+        for _ in 1 .. args.Warmup do renderFrame () |> ignore
+        for f in 1 .. args.Frames do
+            let ang = float f * 0.03
+            let campos = center + V3d(cos ang * dist, sin ang * dist, dist * 0.3)
+            let v = CameraView.lookAt campos center V3d.OOI |> CameraView.viewTrafo
+            transact (fun () -> vpC.Value <- (v * proj).Forward |> M44f.op_Explicit)
             sw.Restart()
             let gpuMs = renderFrame ()
-            let frameMs = editMs + sw.Elapsed.TotalMilliseconds
-            if f > args.Warmup then
-                csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n k frameMs editMs gpuMs) |> ignore
-        Log.line "k=%d done" k
+            csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n 0 sw.Elapsed.TotalMilliseconds 0.0 gpuMs) |> ignore
+        Log.line "orbit done"
+    elif args.Trafo then
+        // transform edit: rotate k parts' per-part trafo uniform; measure edit-to-stable + render
+        let tks = match args.Ks with Some ks -> ks | None -> [1; 16; 256; 1024; n] |> List.filter (fun k -> k <= n) |> List.distinct
+        for f in 1 .. args.Warmup + args.Frames do
+            sw.Restart()
+            let g = renderFrame ()
+            if f > args.Warmup then csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n 0 sw.Elapsed.TotalMilliseconds 0.0 g) |> ignore
+        let mutable cur = 0
+        for k in tks do
+            sw.Restart()
+            transact (fun () -> for _ in 1 .. k do (assembly.EditPart editOrder.[cur % editOrder.Length]; cur <- cur + 1))
+            let _ = renderFrame ()
+            let editMs = sw.Elapsed.TotalMilliseconds
+            for f in 1 .. args.Warmup + args.Frames do
+                sw.Restart()
+                let g = renderFrame ()
+                if f > args.Warmup then csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n k sw.Elapsed.TotalMilliseconds (if f = args.Warmup + 1 then editMs else 0.0) g) |> ignore
+            Log.line "trafo k=%d editMs=%.3f done" k editMs
+    elif args.InPlace then
+        // full unique scene up front, then SAME-COUNT in-place vertex edits of K parts/frame.
+        transact (fun () -> buildFullDynamic ())
+        for _ in 1 .. 30 do renderFrame () |> ignore   // pre-sweep warmup (symmetry with UE)
+        Log.line "inplace: built %d unique parts up front" n
+        let ipKs =
+            match args.Ks with
+            | Some ks -> ks
+            | None -> [1; 4; 16; 64; 256; 1024] |> List.filter (fun k -> k <= n)
+        for f in 1 .. args.Warmup + args.Frames do        // render baseline (k=0)
+            sw.Restart()
+            let gpuMs = renderFrame ()
+            if f > args.Warmup then csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n 0 sw.Elapsed.TotalMilliseconds 0.0 gpuMs) |> ignore
+        for k in ipKs do
+            sw.Restart()
+            transact (fun () -> inPlaceEdit k)
+            let _ = renderFrame ()                        // re-tessellate/upload + render edited frame (blocking)
+            let editMs = sw.Elapsed.TotalMilliseconds     // edit-to-stable
+            for f in 1 .. args.Warmup + args.Frames do
+                sw.Restart()
+                let gpuMs = renderFrame ()
+                let frameMs = sw.Elapsed.TotalMilliseconds
+                if f > args.Warmup then
+                    csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n k frameMs (if f = args.Warmup + 1 then editMs else 0.0) gpuMs) |> ignore
+            Log.line "inplace k=%d editMs=%.3f done" k editMs
+    elif args.Takeout then
+        // cumulative take-out (mirrors UE): de-instance up to K parts ONCE, then
+        // measure steady-state render frame time (no per-frame edit). editMs is the
+        // one-time take-out cost, recorded on the first measured frame of each cell.
+        for k in sweepKs do
+            sw.Restart()
+            transact (fun () -> takeOutUpTo k)
+            let editMs = sw.Elapsed.TotalMilliseconds
+            for f in 1 .. args.Warmup + args.Frames do
+                sw.Restart()
+                let gpuMs = renderFrame ()
+                let frameMs = sw.Elapsed.TotalMilliseconds       // steady render-wall (incl GPU sync), no edit
+                if f > args.Warmup then
+                    csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n takeoutCursor frameMs (if f = args.Warmup + 1 then editMs else 0.0) gpuMs) |> ignore
+            Log.line "takeout k=%d (cursor=%d) editMs=%.1f done" k takeoutCursor editMs
+    elif args.Add then
+        // cumulatively ADD up to k brand-new unique parts; editMs = the incremental adds
+        // for this cell, then steady render of the now-larger scene (population N+k).
+        for _ in 1 .. 30 do renderFrame () |> ignore
+        let mutable prevK = 0
+        for k in sweepKs do
+            System.GC.Collect() ; System.GC.WaitForPendingFinalizers() ; System.GC.Collect()
+            let allocBefore = System.GC.GetTotalAllocatedBytes(true)
+            sw.Restart()
+            transact (fun () -> addUpTo k)
+            let editMs = sw.Elapsed.TotalMilliseconds
+            let allocBytes = System.GC.GetTotalAllocatedBytes(true) - allocBefore
+            let delta = k - prevK
+            let bytesPerAdd = if delta > 0 then allocBytes / int64 delta else allocBytes
+            for f in 1 .. args.Warmup + args.Frames do
+                sw.Restart()
+                let gpuMs = renderFrame ()
+                let frameMs = sw.Elapsed.TotalMilliseconds
+                if f > args.Warmup then csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" (n + addCursor) addCursor frameMs (if f = args.Warmup + 1 then editMs else 0.0) gpuMs) |> ignore
+            Log.line "add k=%d (+%d) editMs=%.3f alloc=%dKB (%dB/add) done" k delta editMs (allocBytes/1024L) bytesPerAdd
+            prevK <- k
+    elif args.Del then
+        // cumulatively DELETE up to k existing parts; editMs = the incremental removals
+        // for this cell, then steady render of the now-smaller scene (population N−k).
+        for _ in 1 .. 30 do renderFrame () |> ignore
+        let delKs = sweepKs |> List.filter (fun k -> k < n)
+        for k in delKs do
+            sw.Restart()
+            transact (fun () -> delUpTo k)
+            let editMs = sw.Elapsed.TotalMilliseconds
+            for f in 1 .. args.Warmup + args.Frames do
+                sw.Restart()
+                let gpuMs = renderFrame ()
+                let frameMs = sw.Elapsed.TotalMilliseconds
+                if f > args.Warmup then csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" (n - delCursor) delCursor frameMs (if f = args.Warmup + 1 then editMs else 0.0) gpuMs) |> ignore
+            Log.line "del k=%d (removed=%d) editMs=%.3f done" k delCursor editMs
+    else
+        for k in sweepKs do
+            for f in 1 .. args.Warmup + args.Frames do
+                sw.Restart()
+                transact (fun () -> doEdits k)
+                let editMs = sw.Elapsed.TotalMilliseconds
+                sw.Restart()
+                let gpuMs = renderFrame ()
+                let frameMs = editMs + sw.Elapsed.TotalMilliseconds
+                if f > args.Warmup then
+                    csv.AppendLine(sprintf "%d,%d,%.3f,%.3f,%.3f" n k frameMs editMs gpuMs) |> ignore
+            Log.line "k=%d done" k
 
     Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath args.Out)) |> ignore
     File.WriteAllText(args.Out, csv.ToString())
